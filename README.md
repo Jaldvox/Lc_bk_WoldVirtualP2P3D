@@ -4,6 +4,12 @@
 
 ### Metaverso 3D P2P descentralizado · visor autónomo C# / WPF con Godot 4.7.2 incrustado
 
+
+
+<p align="center">
+  <img src="https://github.com/radiocantantesmesl-hue/WoldVirtualP2P3D_bk/blob/main/VersionDesesion/CONTRRF/RFC/CONTRUCCION/TLLDCD/src/STM_DOC/docs/img/Desktop-screenshot-12-09-2026_12_48_PM.webp" alt="Isla procedural con nodos P2P" width="100%">
+</p>
+
 [![Release](https://img.shields.io/badge/release-v2.8.1-2ea043?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Chicook/WoldVirtualP2P3D/releases/latest)
 [![.NET 8 WPF](https://img.shields.io/badge/.NET-8.0%20WPF-512bd4?style=for-the-badge&logo=dotnet&logoColor=white)](https://dotnet.microsoft.com)
 [![Godot 4.7.2](https://img.shields.io/badge/Godot-4.7.2-478cbf?style=for-the-badge&logo=godotengine&logoColor=white)](https://godotengine.org)
