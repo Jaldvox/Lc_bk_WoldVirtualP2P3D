@@ -4,6 +4,7 @@
 
 ### Metaverso 3D P2P descentralizado · visor autónomo C# / WPF con Godot 4.7.2 incrustado
 
+## Equipo de Desarrollo 
 
 
 <p align="center">
