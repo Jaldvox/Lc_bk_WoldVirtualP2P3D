@@ -21,15 +21,18 @@
 
     <NoWarn>$(NoWarn);NU1701</NoWarn>
 
-    <AssemblyName>LCDMWoldVirtualP2P3Dv2.8.4</AssemblyName>
+    <AssemblyName>DAOLCDMWoldVirtualP2P3Dv2.9.6</AssemblyName>
+    <Product>DAOLCDMWoldVirtualP2P3Dv2.9.6</Product>
     <RootNamespace>Visor3D</RootNamespace>
 
-    <Version>2.8.4</Version>
-    <AssemblyVersion>2.8.4.0</AssemblyVersion>
-    <FileVersion>2.8.4.0</FileVersion>
+    <Version>2.9.6</Version>
+    <AssemblyVersion>2.9.6.0</AssemblyVersion>
+    <FileVersion>2.9.6.0</FileVersion>
 
-    <Title>Wold Virtual p2p 3D</Title>
-    <Description>Visor 3D — LCDMWoldVirtualP2P3D v2.8.4 (Metaverso oficial con Lucía 3D como anfitriona, registro inmutable por bloques y servidor blockchain oficial integrado)</Description>
+    <Title>DAOLCDMWoldVirtualP2P3Dv2.9.6</Title>
+    <Description>Visor 3D — DAOLCDMWoldVirtualP2P3Dv2.9.6 (conexión P2P interna en la DAO, menú Secciones con chat y diagnóstico, reconexión del túnel y blockchain local)</Description>
+    <LuciaRuntimePath Condition="'$(LuciaRuntimePath)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\..\.dev\rebuild287\lucia_runtime.zip</LuciaRuntimePath>
+    <DefineConstants Condition="'$(GodotSourcePreview)' == 'true'">$(DefineConstants);GODOT_SOURCE_PREVIEW</DefineConstants>
   </PropertyGroup>
 
   <!--
@@ -61,6 +64,26 @@
     <Compile Include="..\STM_actualizar\**\*.cs" Link="STM_actualizar\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Remove="..\**\bin\**\*.cs" />
     <Compile Remove="..\**\obj\**\*.cs" />
+  </ItemGroup>
+
+  <!-- El servicio blockchain Python debe viajar junto al visor publicado para
+       que no dependa de que el checkout del repositorio siga instalado. -->
+  <ItemGroup>
+    <Content Include="..\..\..\STM_BKCH\stm_bkch1\**\*">
+      <Link>STM_BKCH\stm_bkch1\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="..\..\..\STM_BKCH\__init__.py">
+      <Link>STM_BKCH\__init__.py</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="..\..\..\STM_CH\**\*.py">
+      <Link>STM_CH\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <!-- Excluir subcarpetas que son proyectos hermanos o carpetas de descargas -->
@@ -119,6 +142,10 @@
     <None Update="Assets\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Iniciar_Lucia_Visor.ps1">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
   </ItemGroup>
 
   <!-- Recursos embebidos para distribución standalone en un único .exe -->
@@ -147,17 +174,36 @@
          el nombre del fichero versionado en disco. Solo el paquete de la versión
          actual: incrustar un zip de otra versión sería un error silencioso. -->
     <EmbeddedResource Include="..\CopiaDeSeguridad\constructor_godot.zip"
-                      Condition="Exists('..\CopiaDeSeguridad\constructor_godot.zip')"
+                      Condition="'$(GodotSourcePreview)' != 'true' and Exists('..\CopiaDeSeguridad\constructor_godot.zip')"
                       LogicalName="Visor3D.constructor_godot.zip" />
     <EmbeddedResource Include="..\constructor_godot.zip"
-                      Condition="!Exists('..\CopiaDeSeguridad\constructor_godot.zip') and Exists('..\constructor_godot.zip')"
+                      Condition="'$(GodotSourcePreview)' != 'true' and !Exists('..\CopiaDeSeguridad\constructor_godot.zip') and Exists('..\constructor_godot.zip')"
                       LogicalName="Visor3D.constructor_godot.zip" />
+    <EmbeddedResource Include="$(ActualizacionVolatilPath)"
+                      Condition="'$(GodotSourcePreview)' != 'true' and '$(ActualizacionVolatilPath)' != '' and Exists('$(ActualizacionVolatilPath)')"
+                      LogicalName="Visor3D.actualizacion_volatil.zip" />
     <EmbeddedResource Include="..\CopiaDeSeguridad\actualizacion_v2.8.4.zip"
-                      Condition="Exists('..\CopiaDeSeguridad\actualizacion_v2.8.4.zip')"
+                      Condition="'$(GodotSourcePreview)' != 'true' and '$(OmitirPaqueteVolatil)' != 'true' and '$(ActualizacionVolatilPath)' == '' and Exists('..\CopiaDeSeguridad\actualizacion_v2.8.4.zip')"
                       LogicalName="Visor3D.actualizacion_volatil.zip" />
     <EmbeddedResource Include="..\actualizacion_v2.8.4.zip"
-                      Condition="!Exists('..\CopiaDeSeguridad\actualizacion_v2.8.4.zip') and Exists('..\actualizacion_v2.8.4.zip')"
+                      Condition="'$(GodotSourcePreview)' != 'true' and '$(OmitirPaqueteVolatil)' != 'true' and '$(ActualizacionVolatilPath)' == '' and !Exists('..\CopiaDeSeguridad\actualizacion_v2.8.4.zip') and Exists('..\actualizacion_v2.8.4.zip')"
                       LogicalName="Visor3D.actualizacion_volatil.zip" />
+    <EmbeddedResource Include="$(DaoPatchPath)"
+                      Condition="'$(GodotSourcePreview)' != 'true' and '$(DaoPatchPath)' != '' and Exists('$(DaoPatchPath)')"
+                      LogicalName="Visor3D.dao_patch.pck" />
+    <!-- Mundo completo de 2.8.7: la build es autónoma y no depende de la base 2.8.6. -->
+    <EmbeddedResource Include="$(MundoPckPath)"
+                      Condition="'$(GodotSourcePreview)' != 'true' and '$(MundoPckPath)' != '' and Exists('$(MundoPckPath)')"
+                      LogicalName="Visor3D.wvp3d.pck" />
+    <EmbeddedResource Include="$(LuciaRuntimePath)"
+                      Condition="'$(SkipGodotAssets)' != 'true' and Exists('$(LuciaRuntimePath)')"
+                      LogicalName="Visor3D.lucia_runtime.zip" />
   </ItemGroup>
+
+  <Target Name="ValidateLuciaRuntime" BeforeTargets="PrepareForBuild"
+          Condition="'$(SkipGodotAssets)' != 'true'">
+    <Error Condition="!Exists('$(LuciaRuntimePath)')"
+           Text="La distribución v2.9.2 requiere el runtime autónomo de LucIA: $(LuciaRuntimePath). Genera lucia_runtime.zip o indica LuciaRuntimePath. Solo los tests pueden omitirlo con SkipGodotAssets=true." />
+  </Target>
 
 </Project>

@@ -16,9 +16,10 @@ const Identidad = preload("res://gdscrip/Identidad.gd")
 
 ## Registro exclusivo del anfitrión: UUID estable -> índice de isla.
 const REGISTRO_ISLAS := "user://islas_registro.cfg"
+## Isla Única LucIA (sede de LucIA y futura DAO): fija en el origen, fuera del
+## reparto por índice, por lo que nunca se duplica ni se retira.
 
 @export var chunk_size: float = 199.5
-@export var islands_per_row: int = 10
 
 @onready var original_island = $ISLA3DCHUNK
 @onready var original_ocean = $Oceano3D
@@ -35,7 +36,7 @@ var _capas_plantilla: Array = []
 ## y también funciona en LAN. ENet (UDP 8910) queda descartado porque ningún
 ## túnel HTTP transporta UDP, por lo que los clientes remotos nunca conectarían.
 const PUERTO_WS := 8911
-var ws_peer = WebSocketMultiplayerPeer.new()
+var ws_peer: WebSocketMultiplayerPeer = WebSocketMultiplayerPeer.new()
 var next_island_index = 0
 var active_islands = {} # Diccionario: player_id -> island_index
 var owner_names = {} # Diccionario: player_id -> nick del dueño
@@ -140,6 +141,11 @@ func _declarar_avatar(ruta: String) -> void:
 	if id == 0 or id == multiplayer.get_unique_id():
 		return
 	_asignar_avatar(id, ruta, true)
+	# El invitado ya terminó el onboarding en la DAO anfitriona. Avisar para
+	# incorporarlo a la sede única; el mundo conserva su isla personal alrededor.
+	var dao := get_tree().get_first_node_in_group("isla_unica_lucia")
+	if dao != null and dao.has_method("incorporar_vecino_remoto"):
+		dao.call("incorporar_vecino_remoto", id, ruta)
 
 
 ## Respuesta del anfitrion: avatar definitivo (puede ser un sustituto).
@@ -199,6 +205,11 @@ func _aplicar_asignacion_local(asig: Dictionary) -> void:
 	_avatar_confirmado = true
 	if ruta == anterior:
 		return
+	# No reemplazar al avatar visible por una respuesta tardía del anfitrión
+	# después de que el jugador ya haya entrado a su isla.
+	if _mi_isla_anunciada:
+		print("[ChunkManager] Reserva de avatar tardía; se conserva el avatar activo: ", anterior)
+		return
 	set_player_avatar(ruta)
 	if userbase != null and userbase.has_method("snap_camera"):
 		userbase.call("snap_camera")
@@ -216,12 +227,24 @@ func _limpiar_turnos_obsoletos() -> void:
 	for pid in _reciclados.keys():
 		if not vivos.has(int(pid)):
 			_reciclados.erase(pid)
+	var dao := get_tree().get_first_node_in_group("isla_unica_lucia")
+	if dao != null and dao.has_method("sincronizar_vecinos_p2p"):
+		dao.call("sincronizar_vecinos_p2p", vivos)
+
+
+## No inicializar la caché RPC del mundo mientras el peer siga en la sonda.
+func _difundir_mundo(method: String, args: Array, local: bool = false) -> void:
+	for id in multiplayer.get_peers():
+		if not _sondas.has(id):
+			rpc_id.callv([id, method] + args)
+	if local:
+		callv(method, args)
 
 
 func _broadcast_turnos() -> void:
 	if not multiplayer.is_server() or multiplayer.get_peers().is_empty():
 		return
-	rpc("_sync_turnos", {"plazas": _turnos, "reciclados": _reciclados})
+	_difundir_mundo("_sync_turnos", [{"plazas": _turnos, "reciclados": _reciclados}])
 
 
 func mi_turno() -> int:
@@ -245,6 +268,8 @@ func turnos_snapshot() -> Dictionary:
 ## ni quedar en el roster. Lo llama la Sonda del anfitrion.
 func marcar_sonda(id: int) -> void:
 	if not multiplayer.is_server():
+		return
+	if active_islands.has(id) or pending_claims.has(id):
 		return
 	_sondas[id] = true
 	pending_claims.erase(id)
@@ -288,6 +313,7 @@ func _ready():
 	original_island.hide()
 	original_ocean.hide()
 	_desactivar_colision_plantilla()
+	_instanciar_oceano_dao()
 	_mi_nick = _leer_nick()
 	_mi_uuid = Identidad.asegurar_identidad()
 	_mi_isla_guardada = Identidad.leer_mi_isla(_mi_uuid)
@@ -322,10 +348,17 @@ func _ready():
 	print("[ChunkManager/WS]   Host Objetivo: ", target_host)
 	print("[ChunkManager/WS]   Puerto WebSocket (TCP): ", PUERTO_WS)
 
-	# Validación: si el rol es cliente explícito, el host no debe ser loopback.
-	if _is_explicit_client and (target_host == "127.0.0.1" or target_host == "localhost" or target_host.is_empty()):
-		printerr("[ChunkManager/WS] ❌ INCONSISTENCIA: Rol cliente forzado pero host objetivo es loopback o vacío ('", target_host, "'). No se iniciará como cliente remoto.")
-		_is_explicit_client = false
+	if Red.sesion_validada():
+		var existente = multiplayer.multiplayer_peer
+		if not existente is WebSocketMultiplayerPeer or existente.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
+			printerr("[ChunkManager/WS] Sesión validada desconectada; no hay fallback local.")
+			return
+		ws_peer = existente
+		if multiplayer.is_server():
+			_iniciar_como_servidor(true)
+		else:
+			_on_connected_ok()
+		return
 
 	print("[ChunkManager/WS]   Rol EFECTIVO: ", "CLIENTE_REMOTO -> " + target_host if _is_explicit_client else ("SERVIDOR_LOCAL (WS 0.0.0.0:" + str(PUERTO_WS) + ")" if force_host else "AUTO (intentará unirse a un anfitrión local, fallback a servidor)"))
 	print("================================================================")
@@ -373,18 +406,30 @@ func _on_connected_ok():
 	else:
 		rpc_id(1, "_declarar_avatar", ruta_avatar)
 
-func _iniciar_como_servidor():
+func _iniciar_como_servidor(reutilizar: bool = false):
 	# El anfitrión sirve el mundo por WebSocket (TCP 8911). Este es el puerto que el
 	# Visor C# reenvía a través del túnel efímero (cloudflared/serveo/localhost.run),
 	# por lo que los clientes remotos SÍ pueden alcanzarlo. Si se usase ENet (UDP)
 	# como peer principal, los clientes del túnel nunca completarían el handshake.
 	print("[ChunkManager/WS] Creando Servidor WebSocket en puerto ", PUERTO_WS, "...")
-	ws_peer = WebSocketMultiplayerPeer.new()
-	var err := ws_peer.create_server(PUERTO_WS)
-	if err != OK:
-		printerr("[ChunkManager/WS] ERROR al crear servidor WebSocket en ", PUERTO_WS, ": ", err)
-		return
-	multiplayer.multiplayer_peer = ws_peer
+	var modo_local := false
+	if not reutilizar:
+		ws_peer = WebSocketMultiplayerPeer.new()
+		var err := ws_peer.create_server(_last_target_port)
+		if err != OK:
+			if Red.sesion_validada() or _is_explicit_client:
+				printerr("[ChunkManager/WS] ERROR al crear servidor WebSocket: ", err)
+				return
+			printerr("[ChunkManager/WS] ERROR al crear servidor WebSocket en ", _last_target_port, ": ", err,
+					". Se arranca en modo local sin red.")
+			multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+			modo_local = true
+		else:
+			multiplayer.multiplayer_peer = ws_peer
+	else:
+		# Peers que conectaron en el alta siguen siendo sondas hasta su claim real.
+		for id in multiplayer.get_peers():
+			_sondas[int(id)] = true
 
 	# Reservar mi propio avatar antes de registrar mi isla: mi_isla_lista se
 	# emite de inmediato y no debe entrar con una plaza sin asignar.
@@ -396,11 +441,14 @@ func _iniciar_como_servidor():
 	for ip in mis_ips:
 		if ip != "127.0.0.1":
 			ips_txt += ip + " "
-	print("[ChunkManager/WS] ✔ Servidor WebSocket activo en 0.0.0.0:", PUERTO_WS, ". ID del servidor: ", multiplayer.get_unique_id())
-	print("[ChunkManager/WS]   IPs locales para compartir (anfitrión): ", ips_txt.strip_edges() if not ips_txt.is_empty() else "(ninguna no-loopback detectada)")
+	if modo_local:
+		print("[ChunkManager/WS] ✔ Mundo en MODO LOCAL sin red. ID de sesión: ", multiplayer.get_unique_id())
+	else:
+		print("[ChunkManager/WS] ✔ Servidor WebSocket activo en 0.0.0.0:", PUERTO_WS, ". ID del servidor: ", multiplayer.get_unique_id())
+		print("[ChunkManager/WS]   IPs locales para compartir (anfitrión): ", ips_txt.strip_edges() if not ips_txt.is_empty() else "(ninguna no-loopback detectada)")
 
-	# Activar beacon LAN de auto-descubrimiento para que otros equipos en la misma red puedan unirse sin enlace
-	_iniciar_lan_beacon()
+		# Activar beacon LAN de auto-descubrimiento para que otros equipos en la misma red puedan unirse sin enlace
+		_iniciar_lan_beacon()
 
 	# El anfitrión conserva su isla entre reinicios y registra su propia identidad.
 	_cargar_registro_islas()
@@ -413,7 +461,9 @@ func _iniciar_como_servidor():
 	_roster = {_mi_id: {"order": 0, "url": _mi_url, "ip": _mi_ip, "nick": _mi_nick}}
 	_next_order = 1
 	_broadcast_roster()
-	_escribir_host_sesion(_mi_url if not _mi_url.is_empty() else _mi_ip)
+	# En modo local no hay anfitrión que anunciar en p2p_session.json.
+	if not modo_local:
+		_escribir_host_sesion(_mi_url if not _mi_url.is_empty() else _mi_ip)
 
 func _on_connected_fail():
 	_fallo_migracion = true
@@ -426,18 +476,10 @@ func _on_connected_fail():
 
 func _on_peer_connected(id):
 	if multiplayer.is_server():
-		# Enviar a este nuevo jugador las islas que ya existen (con su dueño)
-		for p_id in active_islands:
-			var idx := int(active_islands[p_id])
-			rpc_id(id, "_spawn_island_for_player", p_id, idx,
-					str(owner_names.get(p_id, "")), str(_uuid_por_isla.get(idx, "")))
 		# NO registrar de inmediato: esperar la reclamacion del cliente. Si es
 		# una reconexion (ya tenia isla), se adopta sin crear nada nuevo.
-		_adopt_or_register.bind(id).call_deferred()
-		# Roster: orden de llegada + dirección para poder reconectar tras migración.
-		_roster[id] = {"order": _next_order, "url": "", "ip": "", "nick": ""}
-		_next_order += 1
-		_broadcast_roster()
+		_sondas[id] = true
+		# El roster se incorpora únicamente al recibir el claim del mundo real.
 
 # El cliente anuncia el indice de su isla y su nick al conectarse
 # (-1 = jugador nuevo).
@@ -446,6 +488,18 @@ func _claim_island(idx: int, nick: String, uuid: String = "") -> void:
 	if not multiplayer.is_server():
 		return
 	var sender := multiplayer.get_remote_sender_id()
+	if sender <= 0 or active_islands.has(sender) or pending_claims.has(sender):
+		return
+	_sondas.erase(sender)
+	for p_id in active_islands:
+		var existente_idx := int(active_islands[p_id])
+		rpc_id(sender, "_spawn_island_for_player", p_id, existente_idx,
+			str(owner_names.get(p_id, "")), str(_uuid_por_isla.get(existente_idx, "")))
+	if not _roster.has(sender):
+		_roster[sender] = {"order": _next_order, "url": "", "ip": "", "nick": nick}
+		_next_order += 1
+	_broadcast_roster()
+	_adopt_or_register.bind(sender).call_deferred()
 	pending_claims[sender] = idx
 	pending_uuids[sender] = uuid if Identidad.uuid_valido(uuid) else ""
 	# Nombre único: si otro jugador ya usa ese nick, se sufija (#2, #3...).
@@ -471,7 +525,7 @@ func _sync_roster(data: Dictionary) -> void:
 
 func _broadcast_roster() -> void:
 	if multiplayer.is_server():
-		rpc("_sync_roster", _roster)
+		_difundir_mundo("_sync_roster", [_roster])
 
 # Tras el margen de reclamacion: adoptar isla existente o crear una nueva.
 func _adopt_or_register(id: int) -> void:
@@ -482,8 +536,9 @@ func _adopt_or_register(id: int) -> void:
 		pending_claims.erase(id)
 		pending_uuids.erase(id)
 		return # se fue durante el margen
+	if active_islands.has(id) or not pending_claims.has(id):
+		return
 	if _sondas.has(id):
-		_sondas.erase(id)
 		pending_claims.erase(id)
 		pending_uuids.erase(id)
 		return # solo consulto plazas, no entra al mundo
@@ -547,7 +602,7 @@ func _adoptar_isla(id: int, index: int, uuid: String) -> void:
 	_vincular_propietario(index, id, nick, uuid)
 	# call_local: también actualiza la copia del anfitrión. Si la isla ya estaba
 	# instanciada, el receptor solo refresca dueño y reactiva al jugador propio.
-	rpc("_spawn_island_for_player", id, index, nick, uuid)
+	_difundir_mundo("_spawn_island_for_player", [id, index, nick, uuid], true)
 	print("Reconexion reconocida: jugador ", id, " conserva isla ", index)
 
 
@@ -567,7 +622,7 @@ func _register_player(id: int, uuid: String = "", preferido: int = -1):
 	next_island_index = maxi(next_island_index, index + 1)
 	var nick := str(owner_names.get(id, ""))
 	_vincular_propietario(index, id, nick, uuid)
-	rpc("_spawn_island_for_player", id, index, nick, uuid)
+	_difundir_mundo("_spawn_island_for_player", [id, index, nick, uuid], true)
 
 
 func _indice_activo(index: int) -> bool:
@@ -662,7 +717,7 @@ func _procesar_registro_isla(sender: int, index: int, uuid: String) -> String:
 	var nick := str(owner_names.get(sender, _mi_nick))
 	_vincular_propietario(index, sender, nick, uuid)
 	if is_inside_tree():
-		rpc("_sync_island_owner", index, sender, nick, uuid)
+		_difundir_mundo("_sync_island_owner", [index, sender, nick, uuid])
 	return ""
 
 
@@ -703,7 +758,7 @@ func _on_peer_disconnected(id):
 		active_islands.erase(id)
 		if isla_saliente >= 0 and not _indice_activo(isla_saliente):
 			_drop_fake_key(isla_saliente)
-			rpc("_despawn_island", isla_saliente)
+			_difundir_mundo("_despawn_island", [isla_saliente], true)
 		# La plaza del jugador que se va queda libre para el siguiente.
 		_sondas.erase(id)
 		var liberadas := Turnos.liberar(_turnos, id)
@@ -846,7 +901,11 @@ func _promover_a_servidor() -> void:
 		for idx in active_islands.values():
 			covered[int(idx)] = true
 		for entry in tm2.get_islands():
+			if bool(entry.get("dao", false)):
+				continue
 			var hidx := int(entry["index"])
+			if hidx < 0:
+				continue # la isla DAO no es una plaza de jugador
 			if not covered.has(hidx):
 				active_islands[-1000 - hidx] = hidx
 				covered[hidx] = true
@@ -862,25 +921,28 @@ func _promover_a_servidor() -> void:
 	_migrando = false
 
 # Recupera el indice de mi propia isla desde el historial (la isla bajo mis pies
-# o la mas cercana a mi avatar); -1 si aun no hay historial.
+# o la mas cercana a mi avatar). La Isla Única LucIA no cuenta: no es de nadie.
 func _my_island_index(tm) -> int:
 	if tm == null or not tm.has_method("get_islands"):
 		return 0
 	var islands: Array = tm.get_islands()
-	if islands.is_empty():
-		return 0
-	var best := int(islands[0]["index"])
+	var best := -1
 	var best_d := 1e20
 	for entry in islands:
+		var idx := int(entry["index"])
+		if idx < 0:
+			continue
 		var pos: Vector3 = entry["position"]
 		var d := Vector2(pos.x - userbase.position.x, pos.z - userbase.position.z).length()
 		if d < best_d:
 			best_d = d
-			best = int(entry["index"])
-	return best
+			best = idx
+	return best if best >= 0 else 0
 
 @rpc("authority", "call_local", "reliable")
 func _spawn_island_for_player(id: int, index: int, nick: String = "", uuid: String = ""):
+	if index < 0:
+		return # índices negativos son la DAO, nunca una isla de jugador
 	var nueva := not spawned_indices.has(index)
 	var new_island = null
 	if nueva:
@@ -965,16 +1027,42 @@ func _reactivar_colision_isla(nodo_isla: Node) -> void:
 			cuerpo.collision_mask = int(c["mascara"])
 
 
+## Reparto en cruz cardinal alrededor de la Isla Única LucIA (origen):
+## índice 0 al norte (enfrente), 1 al este (derecha), 2 al oeste (izquierda) y
+## 3 al sur (detrás). A partir del cuarto el patrón se repite en anillos cada
+## vez más alejados, de modo que el origen queda siempre libre para la DAO.
 func _centro_isla(index: int) -> Vector2:
-	var row := int(float(index) / float(islands_per_row))
-	var col := index % islands_per_row
-	var pos_x := 0.0
-	var pos_z := -row * chunk_size
-	if row % 2 == 0:
-		pos_x = -col * chunk_size
-	else:
-		pos_x = -(islands_per_row - 1 - col) * chunk_size
-	return Vector2(pos_x, pos_z)
+	var anillo := int(float(index) / 4.0)
+	var slot := index % 4
+	var dist := float(anillo + 1) * chunk_size
+	match slot:
+		0:
+			return Vector2(0.0, -dist)
+		1:
+			return Vector2(dist, 0.0)
+		2:
+			return Vector2(-dist, 0.0)
+		_:
+			return Vector2(0.0, dist)
+
+
+## Instancia una sola vez la Isla Única LucIA en el origen. No usa índices ni
+## RPC de islas de jugador: el script de la isla la protege con un grupo, así
+## que aunque algo intentara cargarla de nuevo la copia se descarta sola.
+## WoldVirtual3DP2P.tscn monta la única DAO como escena hermana del mundo.
+## Aquí solo se crea su agua, con el mismo bloque oceánico que acompaña a cada
+## isla personal; no se instancia una segunda copia de la sede.
+func _instanciar_oceano_dao() -> void:
+	if get_node_or_null("OceanoDAO") != null:
+		return
+	var oceano_dao := original_ocean.duplicate() as Node3D
+	if oceano_dao == null:
+		return
+	oceano_dao.name = "OceanoDAO"
+	oceano_dao.position = Vector3.ZERO
+	oceano_dao.show()
+	add_child(oceano_dao)
+	print("[DAO] Agua de sede compartida en el origen (0,0,0)")
 
 
 ## Fija la isla propia, la persiste y coloca el avatar solo la primera vez.
@@ -1005,11 +1093,12 @@ func _colocar_avatar_en_isla(index: int) -> void:
 				and bool(cfg.get_value("posicion", "has_saved_pos", false))
 		# La posición solo vale para la misma isla: evita reaparecer en otra.
 		var idx_pos := int(cfg.get_value("posicion", "island_index", -1))
-		if has_pos and idx_pos == index:
-			var sx: float = float(cfg.get_value("posicion", "x", centro.x))
-			var sy: float = float(cfg.get_value("posicion", "y", 42.0))
-			var sz: float = float(cfg.get_value("posicion", "z", centro.y))
-			var srot: float = float(cfg.get_value("posicion", "rot_y", 0.0))
+		var sx: float = float(cfg.get_value("posicion", "x", centro.x))
+		var sy: float = float(cfg.get_value("posicion", "y", 42.0))
+		var sz: float = float(cfg.get_value("posicion", "z", centro.y))
+		var srot: float = float(cfg.get_value("posicion", "rot_y", 0.0))
+		var guardada_cerca_de_isla := Vector2(sx - centro.x, sz - centro.y).length() < chunk_size * 0.45
+		if has_pos and idx_pos == index and guardada_cerca_de_isla:
 			if sy > -5.0:
 				userbase.position = Vector3(sx, sy, sz)
 				userbase.rotation.y = srot

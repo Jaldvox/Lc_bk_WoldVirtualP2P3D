@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -241,6 +243,120 @@ namespace Visor3D
         // Godot process management
         // ──────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Termina motores Godot de ejecuciones anteriores que quedaron vivos al
+        /// morir el visor. Si uno sigue escuchando en el 8911, el mundo nuevo no
+        /// puede crear su servidor: no registra isla y el avatar cae al vacío.
+        /// Además mantiene bloqueado el .exe del runtime e impide re-extraerlo.
+        /// Solo afecta a motores de juego bajo el runtime de este visor (sin --editor).
+        /// </summary>
+        public static int TerminarMotoresHuerfanos(string godotExePath)
+        {
+            if (string.IsNullOrEmpty(godotExePath)) return 0;
+
+            string nombre = Path.GetFileName(godotExePath);
+            var raices = new List<string>
+            {
+                Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "WoldVirtualP2P3D", "runtime"),
+                Path.GetDirectoryName(AppExtractor.RuntimeDir) ?? ""
+            };
+            string? custom = Environment.GetEnvironmentVariable("WOLD_RUNTIME_DIR");
+            if (!string.IsNullOrWhiteSpace(custom))
+                raices.Add(Path.GetDirectoryName(Path.GetFullPath(custom)) ?? "");
+
+            var huerfanos = new List<Process>();
+            try
+            {
+                string consulta = $"SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = '{nombre.Replace("'", "''")}'";
+                using var buscador = new ManagementObjectSearcher(consulta);
+                using var resultados = buscador.Get();
+                foreach (ManagementObject mo in resultados)
+                {
+                    string exe = (mo["ExecutablePath"] as string) ?? "";
+                    string cmd = (mo["CommandLine"] as string) ?? "";
+                    if (string.IsNullOrEmpty(exe)) continue;
+
+                    string exeFull = Path.GetFullPath(exe);
+                    bool esNuestro = string.Equals(exeFull, Path.GetFullPath(godotExePath), StringComparison.OrdinalIgnoreCase);
+                    if (!esNuestro)
+                    {
+                        foreach (string raiz in raices)
+                        {
+                            if (string.IsNullOrEmpty(raiz)) continue;
+                            string raizSep = Path.GetFullPath(raiz).TrimEnd(Path.DirectorySeparatorChar)
+                                + Path.DirectorySeparatorChar;
+                            if (exeFull.StartsWith(raizSep, StringComparison.OrdinalIgnoreCase))
+                            {
+                                esNuestro = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!esNuestro) continue;
+
+                    // El editor abierto a mano no se toca: solo el motor de juego.
+                    if (cmd.Contains("--editor", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!cmd.Contains("--main-pack", StringComparison.OrdinalIgnoreCase) &&
+                        !cmd.Contains("--path", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    int pid = Convert.ToInt32(mo["ProcessId"]);
+                    if (pid == Environment.ProcessId) continue;
+
+                    // El mismo runtime puede alojar varias sesiones de visor en
+                    // perfiles distintos. Un proceso Godot cuyo padre sigue vivo
+                    // pertenece a otra sesión activa y no es un huérfano.
+                    int parentId = Convert.ToInt32(mo["ParentProcessId"] ?? 0);
+                    if (parentId > 0)
+                    {
+                        try
+                        {
+                            using var parent = Process.GetProcessById(parentId);
+                            if (!parent.HasExited) continue;
+                        }
+                        catch (ArgumentException) { }
+                        catch (InvalidOperationException) { }
+                    }
+
+                    try
+                    {
+                        var proceso = Process.GetProcessById(pid);
+                        proceso.Kill();
+                        huerfanos.Add(proceso);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[GodotHwndHost] No se pudo terminar el motor huérfano {pid}: {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[GodotHwndHost] Limpieza de motores huérfanos: {ex.Message}");
+            }
+
+            if (huerfanos.Count == 0) return 0;
+
+            Console.WriteLine($"[GodotHwndHost] {huerfanos.Count} motor(es) huérfano(s) terminado(s) antes de arrancar.");
+            Visor3D.Services.VisorLog.Info($"[GodotHwndHost] {huerfanos.Count} motor(es) huérfano(s) terminado(s) antes de arrancar.");
+            foreach (var proceso in huerfanos)
+            {
+                try
+                {
+                    if (!proceso.WaitForExit(2000))
+                        Console.WriteLine($"[GodotHwndHost] El motor {proceso.Id} no confirmó la salida en 2 s.");
+                }
+                catch { }
+                proceso.Dispose();
+            }
+            // Dejar que el sistema libere los puertos del motor terminado (8911).
+            Thread.Sleep(300);
+            return huerfanos.Count;
+        }
+
         private void LaunchGodotAsync()
         {
             _cts = new CancellationTokenSource();
@@ -269,14 +385,37 @@ namespace Visor3D
                     }
                     if (!string.IsNullOrEmpty(_userArgs))
                         args += $" -- {_userArgs}";
+#if GODOT_SOURCE_PREVIEW
+                    // La vista previa usa Vulkan dentro del HWND hijo de WPF;
+                    // la compilación publicada conserva su configuración propia.
+                    if (!_editorMode) args = "--rendering-driver vulkan " + args;
+#endif
 
                     var psi = new ProcessStartInfo
                     {
                         FileName         = _godotExePath,
                         Arguments        = args,
                         UseShellExecute  = false,
-                        CreateNoWindow   = false
+                        // Godot se integra dentro del visor; no debe abrir otra
+                        // ventana de consola encima del mundo 3D.
+                        CreateNoWindow   = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
                     };
+
+                    bool esParcheDao = !_editorMode &&
+                        string.Equals(_mainPack, AppExtractor.DaoPatchPath, StringComparison.OrdinalIgnoreCase);
+                    // La build con mundo completo no toca la base 2.8.6; solo el modo delta la exige.
+                    bool baseDisponible = esParcheDao && DeltaPackManager.EnsureBasePackAvailable();
+                    if (esParcheDao && !baseDisponible)
+                    {
+                        Console.WriteLine("[GodotHwndHost] ERROR: falta la base original 2.8.6; se cancela el arranque del parche DAO.");
+                        return;
+                    }
+                    if (baseDisponible)
+                    {
+                        psi.Environment["WOLD_BASE_PCK"] = DeltaPackManager.BasePckPath;
+                    }
 
                     if (_editorMode)
                     {
@@ -289,6 +428,17 @@ namespace Visor3D
                         Directory.CreateDirectory(Path.Combine(cache, "Godot"));
                         psi.Environment["LOCALAPPDATA"] = cache;
                     }
+#if GODOT_SOURCE_PREVIEW
+                    // El proceso Godot de la vista previa usa un user:// aislado
+                    // y escribible; así no consume flags ni migra datos reales.
+                    string previewData = Path.Combine(
+                        AppContext.BaseDirectory, "preview_userdata");
+                    string previewGodotUserData = Path.Combine(
+                        previewData, "Godot", "app_userdata", "WoldVirtualP2P3D");
+                    Directory.CreateDirectory(previewGodotUserData);
+                    psi.Environment["APPDATA"] = previewData;
+                    psi.Environment["WVP_GODOT_USER_DATA_DIR"] = previewGodotUserData;
+#endif
 
                     Console.WriteLine($"[GodotHwndHost] Lanzando proceso Godot: {_godotExePath}");
                     Console.WriteLine($"[GodotHwndHost] Mundo: {(_mainPack ?? _projectPath)}");
@@ -296,12 +446,22 @@ namespace Visor3D
                     Console.WriteLine($"[GodotHwndHost] Args de red (tras '--'): {(string.IsNullOrEmpty(_userArgs) ? "(ninguno -> SERVIDOR_LOCAL por defecto)" : _userArgs)}");
                     Debug.WriteLine($"[GodotHwndHost] Lanzando proceso Godot: {_godotExePath} {args}");
 
+                    // Un motor de una ejecución anterior no debe seguir ocupando el 8911.
+                    TerminarMotoresHuerfanos(_godotExePath ?? "");
+
                     _godotProcess = Process.Start(psi);
                     if (_godotProcess == null)
                     {
                         Console.WriteLine("[GodotHwndHost] ERROR: No se pudo iniciar el proceso de Godot.");
                         return;
                     }
+
+                    // Mantener los diagnósticos de Godot en el log persistente
+                    // del visor, aunque su consola no se muestre al usuario.
+                    _godotProcess.OutputDataReceived += (_, e) => RegistrarLogGodot(e.Data, esError: false);
+                    _godotProcess.ErrorDataReceived += (_, e) => RegistrarLogGodot(e.Data, esError: true);
+                    _godotProcess.BeginOutputReadLine();
+                    _godotProcess.BeginErrorReadLine();
 
                     try
                     {
@@ -335,6 +495,7 @@ namespace Visor3D
                     if (hwnd == IntPtr.Zero || token.IsCancellationRequested) return;
 
                     _childHwnd = hwnd;
+                    Console.WriteLine($"[GodotHwndHost] Ventana de Godot detectada (PID={_godotProcess.Id}, HWND=0x{hwnd.ToInt64():X}).");
 
                     // Volver al hilo UI para embeber
                     Application.Current.Dispatcher.Invoke(() =>
@@ -350,6 +511,21 @@ namespace Visor3D
                     Debug.WriteLine($"[GodotHwndHost] Error: {ex.Message}");
                 }
             }, token);
+        }
+
+        private static void RegistrarLogGodot(string? linea, bool esError)
+        {
+            if (string.IsNullOrWhiteSpace(linea)) return;
+            string texto = linea.Trim();
+            if (esError || texto.Contains("ERROR", StringComparison.OrdinalIgnoreCase))
+                Visor3D.Services.VisorLog.Error($"[Godot] {texto}");
+            else if (texto.Contains("WARNING", StringComparison.OrdinalIgnoreCase) || texto.Contains("WARN", StringComparison.OrdinalIgnoreCase))
+                Visor3D.Services.VisorLog.Warn($"[Godot] {texto}");
+            else if (texto.Contains("tunel", StringComparison.OrdinalIgnoreCase) ||
+                     texto.Contains("cloudflare", StringComparison.OrdinalIgnoreCase) ||
+                     texto.Contains("websocket", StringComparison.OrdinalIgnoreCase) ||
+                     texto.Contains("[DAO modular]", StringComparison.OrdinalIgnoreCase))
+                Visor3D.Services.VisorLog.Info($"[Godot] {texto}");
         }
 
         private static IntPtr FindGodotWindow(int pid)
@@ -383,7 +559,10 @@ namespace Visor3D
             }
 
             // Reparentar
-            SetParent(_childHwnd, _hostHwnd);
+            Marshal.SetLastPInvokeError(0);
+            IntPtr parentAnterior = SetParent(_childHwnd, _hostHwnd);
+            int errorParent = Marshal.GetLastPInvokeError();
+            Console.WriteLine($"[GodotHwndHost] SetParent HWND=0x{_childHwnd.ToInt64():X} -> 0x{_hostHwnd.ToInt64():X}; anterior=0x{parentAnterior.ToInt64():X}, error={errorParent}.");
 
             // Quitar decoraciones
             int style = GetWindowLong(_childHwnd, GWL_STYLE);

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Wold Virtual P2P 3D — Portal Oficial con Lucía</title>
-  <meta name="description" content="Portal oficial de acceso y descarga del Metaverso Wold Virtual 3D. Lucía, tu anfitriona 3D, te espera. Conexión P2P directa a través de túnel efímero."/>
+  <title>Wold Virtual P2P 3D — WebNodo · DAO LucIA</title>
+  <meta name="description" content="Comparte tu WebNodo mientras estás conectado. Descarga el visor vigente y entra en la DAO con LucIA: escribe tu nick y valida la conexión antes de elegir tu avatar."/>
   <link rel="preconnect" href="https://fonts.googleapis.com"/>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet"/>
   <style>
@@ -98,7 +98,7 @@
     }
     .dot-pulse {
       width: 8px; height: 8px; border-radius: 50%;
-      background: #34d399; box-shadow: 0 0 10px #34d399;
+      background: currentColor; box-shadow: 0 0 10px currentColor;
       animation: pulseAnim 2s infinite ease-in-out;
     }
     @keyframes pulseAnim {
@@ -271,6 +271,14 @@
       background: rgba(0, 217, 255, 0.2);
     }
 
+    .copy-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .portal-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .share-feedback { font-size: 13px; color: var(--accent); min-height: 1.5em; }
+    @media (max-width: 480px) {
+      .download-card, .steps-section { padding: 22px; }
+      .btn-download-hero { padding: 16px; font-size: 16px; }
+    }
+
     footer {
       font-size: 12.5px; color: var(--muted); text-align: center; line-height: 1.6;
     }
@@ -286,23 +294,23 @@
     <!-- Barra de Insignias -->
     <div class="badge-bar">
       <div class="pill pill-cyan">&#127760; METAVERSO P2P OFICIAL</div>
-      <div class="pill pill-purple">&#127959; LUCÍA 3D — ANFITRIONA</div>
-      <div class="pill pill-green">
+      <div class="pill pill-purple">DAO 3D · LUCIA IA 3D</div>
+      <div class="pill pill-cyan" id="estado-nodo" role="status">
         <span class="dot-pulse"></span>
-        <span id="txt-status-pill">NODO ACTIVO EN L&Iacute;NEA</span>
+        <span id="txt-status-pill">COMPROBANDO WEBNODO</span>
       </div>
     </div>
 
     <!-- Título y Subtítulo -->
     <header>
       <h1>Wold Virtual P2P 3D</h1>
-      <p class="hero-subtitle">Portal WebNodo oficial. <strong style="color:#a855f7">Lucía</strong>, tu anfitriona 3D, te da la bienvenida al metaverso P2P descentralizado. Conéctate directamente a la isla virtual del anfitrión sin depender de servidores centrales.</p>
+      <p class="hero-subtitle">Tu puerta al metaverso compartido. Descarga el visor vigente y conoce a <strong style="color:#a855f7">LucIA en la DAO</strong>: escribe tu nick, valida la conexión y comienza tu recorrido hacia tu propia isla.</p>
     </header>
 
     <!-- Visual Futurista del Metaverso -->
     <div class="portal-frame">
-      <img src="/metaverso.jpg" alt="Portal Holográfico Metaverso 3D" class="portal-img"/>
-      <div class="portal-overlay-badge">&#10024; PORTAL CU&Aacute;NTICO P2P &mdash; SESI&Oacute;N &Uacute;NICA</div>
+      <img src="/metaverso.jpg" alt="Capturas reales de la sede de asambleas DAO 3D y LucIA, la IA 3D que recibe al usuario" class="portal-img"/>
+      <div class="portal-overlay-badge">DAO 3D · ASAMBLEAS · LUCIA IA 3D</div>
     </div>
 
     <!-- Tarjeta de Descarga Principal -->
@@ -318,6 +326,20 @@
         <span>&#11015;</span>
         <span id="lbl-descarga">Descargando datos de la &uacute;ltima versi&oacute;n&hellip;</span>
       </a>
+      <div class="session-grid">
+        <div class="info-box">
+          <div class="label">Versión del visor</div>
+          <div class="val" id="version-visor">Consultando versión…</div>
+        </div>
+      <div class="info-box">
+          <div class="label">Invitación para entrar con Lucía</div>
+          <div class="val" id="link-p2p">Comprobando enlace público…</div>
+        </div>
+      </div>
+      <button type="button" class="copy-btn" id="btn-copy-link" disabled>Copiar invitación de sesión</button>
+      <a href="#" class="btn-download-hero" id="btn-entrar-visor" hidden>Entrar en el mundo con Lucía</a>
+      <p class="share-feedback" id="share-feedback" role="status" aria-live="polite"></p>
+      <p class="portal-note">Comparte esta invitación mientras tu visor y su túnel estén activos. Lleva al anfitrión Lucía y la credencial de esta sesión; el enlace puede cambiar cuando inicies otra sesión.</p>
     </div>
 
     <!-- Pasos para Invitados -->
@@ -343,8 +365,22 @@
       <div class="step-item">
         <div class="step-badge">3</div>
         <div class="step-content">
-          <strong>Identidad y Wallet DeFi</strong>
-          <p>Registra tu hardware y guarda las 12 palabras semilla generadas localmente para tu monedero.</p>
+          <strong>Valida tu nick y conexión con LucIA</strong>
+          <p>Abre la invitación en el visor, escribe tu nick y pulsa «Validar nick y conexión». Lucía te recibirá en la misma sesión antes de elegir avatar.</p>
+        </div>
+      </div>
+      <div class="step-item">
+        <div class="step-badge">4</div>
+        <div class="step-content">
+          <strong>Tu avatar, tu identidad y tu isla</strong>
+          <p>LucIA te acompaña por el registro y el espejo de personalización. Guarda tus palabras semilla en privado. Al cruzar el portal se carga tu isla, sin repetir la selección de avatar.</p>
+        </div>
+      </div>
+      <div class="step-item">
+        <div class="step-badge">5</div>
+        <div class="step-content">
+          <strong>Regresa a la DAO</strong>
+          <p>Consulta las islas de los usuarios conectados y vuelve a la sede para hablar con LucIA o reunirte en el espacio de asambleas DAO y DeFi.</p>
         </div>
       </div>
     </div>
@@ -355,41 +391,85 @@
   </div>
 
   <script>
-    // Token de sesión inyectado por el visor; /api/* lo exige.
     const WT = '{{API_TOKEN}}';
+    const botonCompartir = document.getElementById('btn-copy-link');
+    const botonEntrar = document.getElementById('btn-entrar-visor');
+    const enlaceNodo = document.getElementById('link-p2p');
+    const estadoNodo = document.getElementById('estado-nodo');
+    const textoEstado = document.getElementById('txt-status-pill');
+    const respuestaCompartir = document.getElementById('share-feedback');
+    let enlacePublico = '';
 
-    function copiarEnlace() {
-      const url = document.getElementById('link-p2p').innerText.trim();
-      navigator.clipboard.writeText(url).then(() => {
-        const btn = document.getElementById('btn-copy-link');
-        const orig = btn.innerHTML;
-        btn.innerHTML = '&#9989; &iexcl;Copiado!';
-        setTimeout(() => { btn.innerHTML = orig; }, 2500);
-      }).catch(() => {
-        alert('Enlace: ' + url);
-      });
+    function crearEnlaceDeAplicacion(enlaceSesion) {
+      const invitacion = new URL(enlaceSesion);
+      const raiz = invitacion.searchParams.get('host') || invitacion.origin;
+      const token = invitacion.searchParams.get('invitacion');
+      if (!token) return '';
+      const destino = new URL('woldvirtual://join');
+      destino.searchParams.set('host', raiz);
+      destino.searchParams.set('invitacion', token);
+      return destino.toString();
     }
 
-    document.getElementById('link-p2p').innerText = window.location.href;
-
-    // Cargar datos de la API: el visor anuncia la release vigente real, no la
-    // que venía empaquetada con este portal.
-    fetch('/api/info?token=' + encodeURIComponent(WT)).then(r => r.json()).then(d => {
-      if (d.disponible) {
-        document.getElementById('lbl-descarga').innerText = `Descargar ${d.nombre} (${d.tamano_mb} MB)`;
-        document.getElementById('btn-descarga').href = d.url_descarga;
-        return;
+    botonCompartir.addEventListener('click', async () => {
+      if (!enlacePublico) return;
+      try {
+        await navigator.clipboard.writeText(enlacePublico);
+        respuestaCompartir.textContent = 'Invitación copiada. Compártela para entrar en esta sesión.';
+      } catch {
+        respuestaCompartir.textContent = 'Selecciona y copia el enlace público que aparece arriba.';
       }
-      document.getElementById('lbl-descarga').innerText = 'Descargar la \u00FAltima versi\u00F3n del visor';
-    }).catch(() => {
-      document.getElementById('lbl-descarga').innerText = 'Descargar la \u00FAltima versi\u00F3n del visor';
     });
 
-    fetch('/api/p2p-status?token=' + encodeURIComponent(WT)).then(r => r.json()).then(d => {
-      if (d.online && d.tunnel_url) {
-        document.getElementById('link-p2p').innerText = d.tunnel_url;
+    async function consultar(ruta) {
+      const parametros = new URLSearchParams(window.location.search);
+      parametros.set('token', WT);
+      const endpoint = ruta.split('?')[0];
+      const respuesta = await fetch(endpoint + '?' + parametros.toString(), { cache: 'no-store' });
+      if (!respuesta.ok) throw new Error('WebNodo no disponible');
+      return respuesta.json();
+    }
+
+    async function actualizarVersion() {
+      try {
+        const datos = await consultar('/api/info');
+        if (!datos.disponible) throw new Error('Descarga no disponible');
+        document.getElementById('lbl-descarga').textContent = `Descargar ${datos.nombre} (${datos.tamano_mb} MB)`;
+        document.getElementById('version-visor').textContent = `v${datos.version}`;
+      } catch {
+        document.getElementById('lbl-descarga').textContent = 'Consultar descarga del visor';
+        document.getElementById('version-visor').textContent = 'No se pudo consultar la versión';
       }
-    }).catch(() => {});
+    }
+
+    async function actualizarEstado() {
+      try {
+        const datos = await consultar('/api/p2p-status');
+        if (!datos.online || !datos.tunnel_url) throw new Error('Sin túnel público');
+        const destino = new URL(datos.tunnel_url);
+        if (!['http:', 'https:'].includes(destino.protocol)) throw new Error('Enlace no válido');
+        enlacePublico = datos.invitacion_url || (destino.origin + '/');
+        enlaceNodo.textContent = enlacePublico;
+        botonCompartir.disabled = false;
+        botonEntrar.href = crearEnlaceDeAplicacion(enlacePublico);
+        botonEntrar.hidden = !botonEntrar.href;
+        estadoNodo.className = 'pill pill-green';
+        textoEstado.textContent = 'WEBNODO PÚBLICO ACTIVO';
+      } catch {
+        enlacePublico = '';
+        botonCompartir.disabled = true;
+        botonEntrar.hidden = true;
+        enlaceNodo.textContent = 'Sin enlace público disponible';
+        estadoNodo.className = 'pill pill-cyan';
+        textoEstado.textContent = 'SIN TÚNEL PÚBLICO CONFIRMADO';
+        respuestaCompartir.textContent = '';
+      }
+    }
+
+    actualizarVersion();
+    actualizarEstado();
+    setInterval(actualizarVersion, 60000);
+    setInterval(actualizarEstado, 15000);
   </script>
 </body>
 </html>
