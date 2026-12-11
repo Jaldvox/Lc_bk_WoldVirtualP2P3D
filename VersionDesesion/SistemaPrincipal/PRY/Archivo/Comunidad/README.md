@@ -124,5 +124,11 @@ To ensure smooth review by both human maintainers and AI development agents:
 4. **Incorporation:** Upon consensus, the code is refactored into the official module folders (`src/MTBGT/`, `src/VSC#/`, etc.).
 
 ---
+
+## Documented community contributions / Aportes comunitarios documentados
+
+- [Pytest Cache Configuration — DQ-7 / Configuración de caché de Pytest — DQ-7](Pytest_Cache_DQ7_EN_ES_2026-12-01.md)
+
+---
 *Gracias por colaborar en la construcción del Metaverso P2P 3D.*  
 *Thank you for helping build Wold Virtual P2P 3D.*

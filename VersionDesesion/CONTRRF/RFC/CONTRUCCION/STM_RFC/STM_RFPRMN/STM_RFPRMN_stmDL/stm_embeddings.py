@@ -1,26 +1,31 @@
-"""Codificador semántico real para LucIA mediante *embeddings* locales.
+"""Codificador semántico local para LucIA mediante embeddings de Ollama.
 
-Sustituye la huella de hash por un vector con significado: el expediente
-(código + descripción funcional) se embebe con un modelo de embeddings de
-Ollama y se **contrae** a unas pocas dimensiones para alimentar la red.
+Genera embeddings a partir del expediente (código + descripción funcional)
+cuando Ollama está disponible y comprime el vector a unas pocas dimensiones
+para alimentar la red de LucIA. Si no hay un modelo utilizable, se mantiene la
+compatibilidad con la huella de hash usada por el resto del sistema.
 
-Cadena de detección del modelo:
+Selección del modelo:
+1. RFPRMN_EMBEDDING_MODEL (prioridad máxima).
+2. ``embedding_model`` en STM_RFPRMN/.config/opciones.json.
+3. El modelo conocido más ligero que esté instalado en Ollama.
 
-1. ``RFPRMN_EMBEDDING_MODEL``,
-2. ``"embedding_model"`` en ``STM_RFPRMN/.config/opciones.json``,
-3. el **más ligero** de los modelos de embeddings instalados.
+Compatibilidad API:
+- POST /api/embed (API actual de Ollama).
+- POST /api/embeddings (endpoint heredado).
 
-Se prueban los dos endpoints de Ollama (``/api/embed`` y el heredado
-``/api/embeddings``). Si no hay modelo, el servidor no responde o devuelve
-error, se informa y LucIA cae en la huella de hash de siempre: el refactor
-nunca se rompe por no tener embeddings.
+El módulo no descarga modelos ni inicia Ollama. La detección y los errores son
+locales, acotados por timeout y recuperables mediante una sonda con TTL.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import math
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Optional
@@ -28,7 +33,8 @@ from typing import Optional
 from .stm_analisis import _cargar_configuracion_ia_local
 from .stm_rutas import leer_opciones
 
-#: Modelos de embeddings conocidos, de más ligero a más pesado (nombre -> GB).
+
+#: Modelos de embeddings conocidos, ordenados por tamaño aproximado (GB).
 MODELOS_EMBEDDING: dict[str, float] = {
     "all-minilm": 0.05,
     "nomic-embed-text": 0.27,
@@ -36,112 +42,304 @@ MODELOS_EMBEDDING: dict[str, float] = {
     "mxbai-embed-large": 0.67,
     "bge-m3": 1.2,
 }
-#: Dimensiones a las que se contrae el embedding para la red de LucIA.
+
+#: Dimensiones de salida para la red de LucIA.
 DIMENSIONES = 8
-#: Máximo de texto enviado al modelo (los embeddings truncan de todos modos).
+
+#: Límite defensivo del texto enviado a Ollama.
 MAX_CARACTERES = 8000
-#: Caché de vectores ya calculados (texto corto -> vector).
-_CACHE_TEXTO: dict[tuple[str, str], list[float]] = {}
-#: Estado de la sonda de capacidades (se calcula una vez por proceso).
-_SONDA: dict = {"hecha": False, "ok": False, "modelo": "", "dim": 0, "motivo": ""}
+
+#: Límites y tiempos de espera de red/caché.
+MAX_RESPUESTA_BYTES = 8 * 1024 * 1024
+MAX_ENTRADAS_CACHE = 64
+TIMEOUT_MODELOS = 5
+TIMEOUT_SONDA = 10
+TIMEOUT_EMBEDDING = 30
+TTL_SONDA_OK = 300.0
+TTL_SONDA_ERROR = 30.0
+
+#: Caché LRU: (modelo, endpoint, SHA-256 del texto recortado) -> vector.
+_CACHE_TEXTO: OrderedDict[tuple[str, str, str], tuple[float, ...]] = OrderedDict()
+
+#: Protege la sonda y la caché frente a llamadas concurrentes.
+_BLOQUEO = threading.RLock()
+
+#: Estado de la sonda. Se conserva la forma del diccionario público anterior.
+_SONDA: dict[str, object] = {
+    "hecha": False,
+    "ok": False,
+    "modelo": "",
+    "dim": 0,
+    "motivo": "",
+}
+_SONDA_TS = 0.0
 
 
 def _afirmativo(valor: object) -> bool:
+    """Interpreta valores booleanos procedentes de configuración."""
     if isinstance(valor, str):
         return valor.strip().lower() in {"1", "si", "sí", "s", "y", "yes", "true"}
     return bool(valor)
 
 
+def _endpoint_ollama() -> str:
+    """Devuelve la URL base configurada para Ollama, sin barras finales."""
+    endpoint, _ = _cargar_configuracion_ia_local()
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValueError("la URL de Ollama está vacía o no es válida")
+    return endpoint.strip().rstrip("/")
+
+
+def _leer_json(respuesta: object, limite: int = MAX_RESPUESTA_BYTES) -> object:
+    """Lee una respuesta JSON con un límite para evitar consumir memoria sin control."""
+    contenido = respuesta.read(limite + 1)  # type: ignore[attr-defined]
+    if len(contenido) > limite:
+        raise ValueError("la respuesta de Ollama supera el tamaño permitido")
+    try:
+        return json.loads(contenido.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Ollama devolvió una respuesta JSON inválida") from error
+
+
 def modelo_configurado() -> str:
-    """Modelo de embeddings pedido por entorno o por opciones (o cadena vacía)."""
+    """Modelo solicitado por entorno o configuración; cadena vacía si no existe."""
     desde_entorno = os.environ.get("RFPRMN_EMBEDDING_MODEL", "").strip()
     if desde_entorno:
         return desde_entorno
-    valor = leer_opciones().get("embedding_model")
-    return str(valor).strip() if valor else ""
 
-
-def modelos_instalados() -> set[str]:
-    """Nombres de los modelos instalados en Ollama (vacío si no responde)."""
     try:
-        endpoint, _ = _cargar_configuracion_ia_local()
-        with urllib.request.urlopen(f"{endpoint}/api/tags", timeout=5) as resp:
-            datos = json.loads(resp.read().decode("utf-8"))
-    except Exception:  # noqa: BLE001 - Ollama puede estar apagado
-        return set()
+        opciones = leer_opciones()
+    except Exception:  # noqa: BLE001 - una configuración ilegible no debe romper el fallback
+        return ""
+
+    if not isinstance(opciones, dict):
+        return ""
+    valor = opciones.get("embedding_model")
+    return valor.strip() if isinstance(valor, str) else ""
+
+
+def _nombres_modelos_instalados(endpoint: str) -> list[str]:
+    """Consulta Ollama y devuelve los nombres exactos de los modelos instalados."""
+    peticion = urllib.request.Request(
+        f"{endpoint}/api/tags",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(peticion, timeout=TIMEOUT_MODELOS) as respuesta:
+        datos = _leer_json(respuesta)
+
+    if not isinstance(datos, dict) or not isinstance(datos.get("models"), list):
+        raise ValueError("Ollama devolvió una lista de modelos con formato inválido")
+
     nombres: set[str] = set()
-    for modelo in datos.get("models", []):
-        if isinstance(modelo, dict):
-            for clave in ("name", "model"):
-                nombre = str(modelo.get(clave, "") or "").strip().lower()
-                if nombre:
-                    nombres.add(nombre)
-                    nombres.add(nombre.split(":")[0])
-    return nombres
+    for modelo in datos["models"]:
+        if not isinstance(modelo, dict):
+            continue
+        for clave in ("name", "model"):
+            nombre = modelo.get(clave)
+            if isinstance(nombre, str) and nombre.strip():
+                nombres.add(nombre.strip())
+
+    return sorted(nombres, key=str.lower)
 
 
-def detectar_modelo() -> str:
-    """Modelo de embeddings a usar: el configurado o el más ligero instalado."""
-    pedido = modelo_configurado()
-    if pedido:
-        return pedido
-    instalados = modelos_instalados()
-    for nombre in sorted(MODELOS_EMBEDDING, key=lambda n: MODELOS_EMBEDDING[n]):
-        if nombre in instalados:
-            return nombre
+def _nombre_base_modelo(nombre: str) -> str:
+    """Elimina el tag de un nombre de modelo sin eliminar su namespace."""
+    return nombre.strip().split(":", 1)[0].lower()
+
+
+def _esta_instalado(modelo: str, instalados: set[str]) -> bool:
+    """Comprueba el modelo respetando tags explícitos distintos de ``latest``."""
+    solicitado = modelo.strip().lower()
+    nombres = {nombre.lower() for nombre in instalados}
+    if solicitado in nombres:
+        return True
+
+    base, separador, tag = solicitado.partition(":")
+    if not separador or tag == "latest":
+        return base in nombres or any(_nombre_base_modelo(nombre) == base for nombre in nombres)
+    return False
+
+
+def _seleccionar_modelo_ligero(nombres: list[str]) -> str:
+    """Selecciona el modelo conocido más ligero, conservando su tag instalado."""
+    for base in sorted(MODELOS_EMBEDDING, key=lambda nombre: (MODELOS_EMBEDDING[nombre], nombre)):
+        candidatos = [nombre for nombre in nombres if _nombre_base_modelo(nombre) == base]
+        if candidatos:
+            # Prioriza :latest; si no existe, usa un tag instalado real.
+            return min(
+                candidatos,
+                key=lambda nombre: (
+                    nombre.lower().partition(":")[2] not in {"", "latest"},
+                    nombre.lower(),
+                ),
+            )
     return ""
 
 
-def _peticion(endpoint: str, ruta: str, carga: dict, timeout: int) -> list[float]:
-    """POST a Ollama y devuelve el vector; lanza si no hay embedding."""
-    peticion = urllib.request.Request(
-        f"{endpoint}{ruta}", data=json.dumps(carga).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(peticion, timeout=timeout) as respuesta:
-        datos = json.loads(respuesta.read().decode("utf-8"))
-    vector = datos.get("embedding")
-    if not vector:
-        lista = datos.get("embeddings") or []
-        vector = lista[0] if lista else None
+def modelos_instalados() -> set[str]:
+    """Nombres instalados en Ollama (vacío si el servidor no responde).
+
+    Se incluyen tanto el nombre completo como el alias sin tag para mantener
+    la compatibilidad con las comprobaciones que usan el nombre base.
+    """
+    try:
+        nombres = _nombres_modelos_instalados(_endpoint_ollama())
+    except Exception:  # noqa: BLE001 - Ollama puede estar apagado
+        return set()
+
+    resultado: set[str] = set()
+    for nombre in nombres:
+        resultado.add(nombre.lower())
+        resultado.add(_nombre_base_modelo(nombre))
+    return resultado
+
+
+def detectar_modelo() -> str:
+    """Devuelve el modelo configurado o el modelo conocido más ligero instalado."""
+    pedido = modelo_configurado()
+    if pedido:
+        return pedido
+
+    try:
+        nombres = _nombres_modelos_instalados(_endpoint_ollama())
+    except Exception:  # noqa: BLE001 - el estado detallado se informa en estado()
+        return ""
+    return _seleccionar_modelo_ligero(nombres)
+
+
+def _extraer_vector(datos: object) -> list[float]:
+    """Acepta las respuestas actuales y heredadas de la API de Ollama."""
+    if not isinstance(datos, dict):
+        raise ValueError("Ollama devolvió una respuesta de embedding inválida")
+
+    vector: object = datos.get("embedding")
+    if not isinstance(vector, list):
+        embeddings = datos.get("embeddings")
+        if isinstance(embeddings, list) and embeddings:
+            vector = embeddings[0]
+
     if not isinstance(vector, list) or not vector:
-        raise ValueError("Ollama no devolvió un embedding válido.")
-    return [float(valor) for valor in vector]
+        raise ValueError("Ollama no devolvió un embedding válido")
+
+    resultado: list[float] = []
+    for valor in vector:
+        if isinstance(valor, bool):
+            raise ValueError("Ollama devolvió un valor booleano dentro del embedding")
+        try:
+            numero = float(valor)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Ollama devolvió un valor no numérico dentro del embedding") from error
+        if not math.isfinite(numero):
+            raise ValueError("Ollama devolvió NaN o infinito dentro del embedding")
+        resultado.append(numero)
+
+    return resultado
 
 
-def _embeber(endpoint: str, modelo: str, texto: str, timeout: int = 30) -> list[float]:
-    """Prueba ``/api/embed`` y, si falla, el endpoint heredado."""
+def _peticion(endpoint: str, ruta: str, carga: dict, timeout: int) -> list[float]:
+    """Envía una petición POST a Ollama y valida el vector recibido."""
+    cuerpo = json.dumps(carga, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    peticion = urllib.request.Request(
+        f"{endpoint}{ruta}",
+        data=cuerpo,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(peticion, timeout=timeout) as respuesta:
+        datos = _leer_json(respuesta)
+    return _extraer_vector(datos)
+
+
+def _embeber(endpoint: str, modelo: str, texto: str, timeout: int = TIMEOUT_EMBEDDING) -> list[float]:
+    """Usa la API actual y recurre a la heredada si la primera no es compatible."""
     recorte = texto[:MAX_CARACTERES]
     try:
-        return _peticion(endpoint, "/api/embed",
-                         {"model": modelo, "input": recorte}, timeout)
-    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, OSError):
-        return _peticion(endpoint, "/api/embeddings",
-                         {"model": modelo, "prompt": recorte}, timeout)
+        return _peticion(
+            endpoint,
+            "/api/embed",
+            {"model": modelo, "input": recorte},
+            timeout,
+        )
+    except (urllib.error.HTTPError, ValueError):
+        # Ollama antiguo o una respuesta nueva con un formato no reconocido.
+        # Los errores de conexión (URLError) no se reintentan: ambos endpoints
+        # dependen del mismo servidor y repetir solo añadiría latencia.
+        return _peticion(
+            endpoint,
+            "/api/embeddings",
+            {"model": modelo, "prompt": recorte},
+            timeout,
+        )
 
 
-def estado() -> dict:
-    """Estado del codificador semántico (con sonda cacheada)."""
-    if _SONDA["hecha"]:
+def _registrar_fallo(modelo: str, motivo: str) -> dict[str, object]:
+    """Guarda un fallo temporal con TTL corto para permitir la recuperación."""
+    global _SONDA_TS
+    with _BLOQUEO:
+        _SONDA.update({
+            "hecha": True,
+            "ok": False,
+            "modelo": modelo,
+            "dim": 0,
+            "motivo": motivo,
+        })
+        _SONDA_TS = time.monotonic()
         return dict(_SONDA)
-    _SONDA["hecha"] = True
-    modelo = detectar_modelo()
-    _SONDA["modelo"] = modelo
-    if not modelo:
-        _SONDA["motivo"] = ("sin modelo de embeddings instalado "
-                            "(p. ej. `ollama pull all-minilm`, 46 MB)")
+
+
+def estado() -> dict[str, object]:
+    """Estado del codificador semántico, con sonda compartida y caché temporal."""
+    global _SONDA_TS
+
+    with _BLOQUEO:
+        ahora = time.monotonic()
+        ttl = TTL_SONDA_OK if _SONDA["ok"] else TTL_SONDA_ERROR
+        if _SONDA["hecha"] and ahora - _SONDA_TS < ttl:
+            return dict(_SONDA)
+
+        modelo = modelo_configurado()
+        try:
+            endpoint = _endpoint_ollama()
+            nombres = _nombres_modelos_instalados(endpoint)
+        except Exception as error:  # noqa: BLE001 - degradación segura a hash
+            return _registrar_fallo(
+                modelo,
+                f"Ollama no está disponible o no responde ({error})",
+            )
+
+        if not modelo:
+            modelo = _seleccionar_modelo_ligero(nombres)
+            if not modelo:
+                return _registrar_fallo(
+                    "",
+                    "no hay un modelo de embeddings conocido instalado "
+                    "(p. ej. `ollama pull all-minilm`)" if not nombres else
+                    "no hay un modelo de embeddings compatible conocido instalado",
+                )
+        elif not _esta_instalado(modelo, set(nombres)):
+            return _registrar_fallo(
+                modelo,
+                f"el modelo de embeddings '{modelo}' no está instalado en Ollama",
+            )
+
+        try:
+            vector = _embeber(endpoint, modelo, "sonda de LucIA", timeout=TIMEOUT_SONDA)
+        except Exception as error:  # noqa: BLE001 - no debe romper el flujo principal
+            return _registrar_fallo(modelo, f"Ollama no devolvió embeddings ({error})")
+
+        _SONDA.update({
+            "hecha": True,
+            "ok": True,
+            "modelo": modelo,
+            "dim": len(vector),
+            "motivo": "",
+        })
+        _SONDA_TS = time.monotonic()
         return dict(_SONDA)
-    if modelo not in modelos_instalados():
-        _SONDA["motivo"] = (f"el modelo de embeddings '{modelo}' no está "
-                            "instalado en Ollama")
-        return dict(_SONDA)
-    try:
-        endpoint, _ = _cargar_configuracion_ia_local()
-        vector = _embeber(endpoint, modelo, "sonda de LucIA", timeout=10)
-    except Exception as error:  # noqa: BLE001 - se informa y se degrada
-        _SONDA["motivo"] = f"Ollama no devolvió embeddings ({error})"
-        return dict(_SONDA)
-    _SONDA.update({"ok": True, "dim": len(vector), "motivo": ""})
-    return dict(_SONDA)
 
 
 def disponible() -> bool:
@@ -150,54 +348,116 @@ def disponible() -> bool:
 
 
 def codificar(texto: str) -> Optional[list[float]]:
-    """Embedding del texto, o ``None`` si no se puede calcular."""
+    """Calcula el embedding o devuelve ``None`` para activar el fallback de hash."""
+    if not isinstance(texto, str) or not texto.strip():
+        return None
+
+    texto_recortado = texto[:MAX_CARACTERES]
     datos = estado()
     if not datos["ok"]:
         return None
-    clave = (datos["modelo"], hashlib.sha256(texto.encode("utf-8", "replace")).hexdigest())
-    if clave in _CACHE_TEXTO:
-        return _CACHE_TEXTO[clave]
+
+    modelo = str(datos["modelo"])
     try:
-        endpoint, _ = _cargar_configuracion_ia_local()
-        vector = _embeber(endpoint, datos["modelo"], texto)
-    except Exception as error:  # noqa: BLE001 - se degrada a hash
-        _SONDA["ok"] = False
-        _SONDA["motivo"] = f"fallo al embeber ({error})"
+        endpoint = _endpoint_ollama()
+    except Exception as error:  # noqa: BLE001 - se informa sin romper el consumidor
+        _registrar_fallo(modelo, f"no se pudo obtener la URL de Ollama ({error})")
         return None
-    if len(_CACHE_TEXTO) >= 64:
-        _CACHE_TEXTO.clear()
-    _CACHE_TEXTO[clave] = vector
-    return vector
+
+    huella = hashlib.sha256(texto_recortado.encode("utf-8", "replace")).hexdigest()
+    clave = (modelo, endpoint, huella)
+
+    with _BLOQUEO:
+        almacenado = _CACHE_TEXTO.get(clave)
+        if almacenado is not None:
+            _CACHE_TEXTO.move_to_end(clave)
+            return list(almacenado)
+
+    try:
+        vector = _embeber(endpoint, modelo, texto_recortado)
+    except Exception as error:  # noqa: BLE001 - degradación temporal a hash
+        _registrar_fallo(modelo, f"fallo al embeber ({error})")
+        return None
+
+    vector_cache = tuple(vector)
+    with _BLOQUEO:
+        _CACHE_TEXTO[clave] = vector_cache
+        _CACHE_TEXTO.move_to_end(clave)
+        while len(_CACHE_TEXTO) > MAX_ENTRADAS_CACHE:
+            _CACHE_TEXTO.popitem(last=False)
+
+    return list(vector_cache)
 
 
 def _signo(indice: int) -> float:
-    """Signo determinista (paridad Thue-Morse): estable entre procesos."""
+    """Signo determinista basado en la secuencia de Thue-Morse."""
     return 1.0 if bin(indice).count("1") % 2 == 0 else -1.0
 
 
 def contraer(vector: list[float], dims: int = DIMENSIONES) -> list[float]:
-    """Contrae un embedding de cualquier dimensión a ``dims`` valores en [0,1].
+    """Comprime un embedding a ``dims`` valores finitos en el intervalo [0, 1].
 
-    *Feature hashing* con signos alternos, normalización L2 y compresión con
-    ``tanh``: preserva de forma aproximada las distancias, mantiene un rango
-    útil (no todo pegado a 0.5) y no depende de la dimensión del modelo
-    (384, 768, 1024...).
+    Usa feature hashing con signos deterministas, normalización L2 y ``tanh``.
+    La salida tiene siempre el mismo tamaño, independientemente de que el
+    modelo genere 384, 768, 1024 u otra cantidad de dimensiones.
     """
+    if isinstance(dims, bool) or not isinstance(dims, int) or dims <= 0:
+        raise ValueError("dims debe ser un entero positivo")
     if not vector:
         return [0.5] * dims
+
+    numeros: list[float] = []
+    for valor in vector:
+        try:
+            numero = float(valor)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("el embedding contiene un valor no numérico") from error
+        if not math.isfinite(numero):
+            raise ValueError("el embedding contiene NaN o infinito")
+        numeros.append(numero)
+
+    # Escalar antes de acumular evita overflow incluso con entradas finitas
+    # de magnitud extrema; la normalización posterior elimina esa escala.
+    escala = max((abs(numero) for numero in numeros), default=0.0)
+    if escala == 0.0:
+        return [0.5] * dims
+
     acumulado = [0.0] * dims
-    for indice, valor in enumerate(vector):
-        acumulado[indice % dims] += _signo(indice) * float(valor)
-    norma = math.sqrt(sum(valor * valor for valor in acumulado))
+    for indice, numero in enumerate(numeros):
+        acumulado[indice % dims] += _signo(indice) * (numero / escala)
+
+    norma = math.hypot(*acumulado)
     if norma <= 0.0:
         return [0.5] * dims
+
     return [0.5 + 0.5 * math.tanh(3.0 * valor / norma) for valor in acumulado]
 
 
+def reiniciar_cache() -> None:
+    """Invalida la sonda y la caché tras cambiar la configuración de Ollama.
+
+    Útil para tests, recargas de configuración o cambios de modelo en tiempo
+    de ejecución. No realiza ninguna petición de red.
+    """
+    global _SONDA_TS
+    with _BLOQUEO:
+        _CACHE_TEXTO.clear()
+        _SONDA.update({
+            "hecha": False,
+            "ok": False,
+            "modelo": "",
+            "dim": 0,
+            "motivo": "",
+        })
+        _SONDA_TS = 0.0
+
+
 def describir() -> str:
-    """Línea de estado legible del codificador."""
+    """Devuelve una línea legible con el estado del codificador."""
     datos = estado()
     if not datos["ok"]:
         return f"Embeddings: no disponibles ({datos['motivo']}); se usa huella de hash."
-    return (f"Embeddings: {datos['modelo']} · {datos['dim']} dimensiones "
-            f"contráidas a {DIMENSIONES} para la red de LucIA.")
+    return (
+        f"Embeddings: {datos['modelo']} · {datos['dim']} dimensiones "
+        f"contraídas a {DIMENSIONES} para la red de LucIA."
+    )
